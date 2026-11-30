@@ -1,0 +1,62 @@
+#!/bin/bash
+# delete-bash-history picks bash history entries with fzf and deletes them from
+# $HISTFILE. Other open shells keep them in memory but never write them back,
+# since they only append with history -a.
+#
+# usage: delete-bash-history [-s] [histfile]
+#
+#   -s  only list entries in which delemark-scan finds secrets
+
+set -o pipefail
+
+secrets=
+if [[ $1 == -s ]]; then
+  secrets=1
+  shift
+fi
+histfile=${1:-${HISTFILE:-$HOME/.bash_history.$UID}}
+
+hits=
+if [[ $secrets ]]; then
+  hits=$(delemark-scan -max-size 0 -skip false-positive-high "$histfile")
+  case $? in
+    0)
+      echo "no secrets found in $histfile" >&2
+      exit 0
+      ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+  # Keep only the line numbers of "<path>:<line>:<col>: <value>".
+  hits=$(awk -v p="$histfile:" '{ print substr($0, length(p) + 1) }' <<<"$hits" | cut -d: -f1)
+fi
+
+sel=$(awk -v hits="$hits" '
+    BEGIN { filter = split(hits, h, "\n"); for (i in h) hit[h[i]] }
+    /^#[0-9]+$/ { n++; ts[n] = substr($0, 2); next }
+    {
+      cmd[n] = (n in cmd) ? cmd[n] " ⏎ " $0 : $0
+      if (FNR in hit) keep[n]
+    }
+    END {
+      for (i = n; i > 0; i--)
+        if (!filter || i in keep)
+          printf "%d\t%s\t%s\n", i, strftime("%F %T", ts[i]), cmd[i]
+    }
+  ' "$histfile" |
+  fzf --multi --no-sort --delimiter='\t' --with-nth=2.. \
+    --bind=ctrl-a:select-all --header='TAB: mark  C-a: mark all matches  C-/: wrap  RET: delete') || exit
+
+tmp=$(mktemp "$histfile.XXXXXX") || exit
+if cut -f1 <<<"$sel" | awk '
+    NR == FNR { del[$1]; next }
+    /^#[0-9]+$/ { n++ }
+    !(n in del)
+  ' - "$histfile" >"$tmp"; then
+  mv "$tmp" "$histfile"
+else
+  rm -f "$tmp"
+  exit 1
+fi
+
+echo "deleted $(wc -l <<<"$sel") entries from $histfile" >&2
