@@ -70,6 +70,7 @@ upgrader-go() {
       github.com/homeport/dyff/cmd/dyff \
       github.com/junegunn/fzf \
       github.com/magefile/mage \
+      github.com/mikefarah/yq/v4 \
       github.com/profclems/glab/cmd/glab \
       github.com/shurcooL/markdownfmt \
       github.com/smartystreets/goconvey \
