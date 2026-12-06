@@ -1,0 +1,188 @@
+#!/bin/bash
+#
+# git scrub: remove the local leftovers of rewritten history (backup refs,
+# reflogs, stashes, stale pseudo-refs, tool state) and prune every object that
+# is no longer reachable. Without --force it only reports what it would remove.
+#
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: git scrub [-f | --force]
+
+Removes local leftovers of rewritten history so that no old objects remain in
+this repository: refs/original/*, all reflogs, all stash entries, ORIG_HEAD,
+FETCH_HEAD and AUTO_MERGE, .git/filter-repo/ and .git/rr-cache/, then runs
+git gc --prune=now --aggressive. Without --force it only reports what would be
+removed.
+
+  -f, --force    actually remove
+
+It refuses to run while remote-tracking refs still hold old history, or while
+a rebase, merge, cherry-pick, revert or bisect is in progress. Other clones,
+backups and freed disk blocks are not touched.
+EOF
+}
+
+force=false
+while [ $# -gt 0 ]; do
+  case $1 in
+    -f | --force) force=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "git scrub: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+
+report() { printf '%-20s %s\n' "$1:" "$2"; }
+
+# describe_objects reads object ids on stdin and prints a count by type.
+describe_objects() {
+  local types
+  types=$(git cat-file --batch-check='%(objecttype)' | sort | uniq -c | awk '{printf "%s%d %ss", sep, $1, $2; sep=", "}')
+  echo "${types:-none}"
+}
+
+# The refs that go away; everything else in --all survives.
+original_refs=$(git for-each-ref --format='%(refname)' refs/original/)
+stash_count=0
+if git rev-parse -q --verify refs/stash >/dev/null; then
+  stash_count=$(git rev-list --walk-reflogs --count refs/stash)
+fi
+survivors=(--exclude='refs/original/*' --exclude=refs/stash --all)
+removed=(--reflog --glob='refs/original/*')
+[ "$stash_count" -gt 0 ] && removed+=(refs/stash)
+
+reflog_files=$(find "$common_dir/logs" "$common_dir"/worktrees/*/logs -type f 2>/dev/null || true)
+reflog_entries=0
+reflog_count=0
+if [ -n "$reflog_files" ]; then
+  reflog_count=$(wc -l <<<"$reflog_files")
+  reflog_entries=$(xargs -d '\n' cat <<<"$reflog_files" | wc -l)
+fi
+
+# Every worktree has its own pseudo-refs, index and in-progress operations.
+mapfile -t worktrees < <(git worktree list --porcelain | sed -n 's/^worktree //p')
+pseudo_refs=() # "<worktree><TAB><ref>"
+in_progress=()
+index_blobs=""
+for wt in "${worktrees[@]}"; do
+  [ -d "$wt" ] || continue # prunable worktree whose directory is gone
+  wt_git_dir=$(git -C "$wt" rev-parse --path-format=absolute --git-dir)
+  for r in ORIG_HEAD AUTO_MERGE; do
+    git -C "$wt" rev-parse -q --verify "$r" >/dev/null && pseudo_refs+=("$wt"$'\t'"$r")
+  done
+  [ -e "$wt_git_dir/FETCH_HEAD" ] && pseudo_refs+=("$wt"$'\t'FETCH_HEAD)
+  for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG sequencer; do
+    [ -e "$wt_git_dir/$f" ] && in_progress+=("$wt: $f")
+  done
+  if [ "$(git -C "$wt" rev-parse --is-bare-repository)" = false ]; then
+    # Skip gitlinks (mode 160000): those are submodule commits, not objects here.
+    index_blobs+=$(git -C "$wt" ls-files --stage | awk '$1 != "160000" {print $2}')$'\n'
+  fi
+done
+
+tool_dirs=()
+for d in filter-repo rr-cache; do
+  # git gc recreates an empty rr-cache/, so only non-empty directories count.
+  [ -n "$(find "$common_dir/$d" -mindepth 1 -print -quit 2>/dev/null)" ] && tool_dirs+=("$common_dir/$d")
+done
+
+# Objects that only the removed refs and reflogs keep alive, plus objects
+# that are already unreachable from everything.
+pruned=$(
+  {
+    git rev-list --objects "${removed[@]}" --not "${survivors[@]}" | cut -d' ' -f1
+    git fsck --unreachable --no-progress 2>/dev/null | awk '$1 == "unreachable" {print $3}'
+  } | sort -u
+)
+# Old commits that survive only because remote-tracking refs point at them.
+held_by_remotes=$(git rev-list --count "${removed[@]}" --not --exclude='refs/remotes/*' "${survivors[@]}")
+held_by_remotes=$((held_by_remotes - $(git rev-list --count "${removed[@]}" --not "${survivors[@]}")))
+# Blobs that no surviving commit contains but an index does. git gc keeps
+# them, for example an old file still staged in a worktree after a rewrite.
+index_only=$(comm -23 <(sed '/^$/d' <<<"$index_blobs" | sort -u) <(git rev-list --objects "${survivors[@]}" | cut -d' ' -f1 | sort -u) | wc -l)
+
+# count-objects warns about "garbage" in linked worktrees' refs/; not ours.
+sizes() { git count-objects -vH 2>/dev/null | awk -F': ' '$1 == "size-pack" {p=$2} $1 == "size" {l=$2} END {printf "%s in packs, %s loose", p, l}'; }
+
+report "refs/original" "$(if [ -n "$original_refs" ]; then echo "$(wc -l <<<"$original_refs") refs"; else echo none; fi)"
+report "reflogs" "$(if [ "$reflog_entries" -gt 0 ]; then echo "$reflog_entries entries in $reflog_count reflogs"; else echo none; fi)"
+report "stash" "$(if [ "$stash_count" -gt 0 ]; then echo "$stash_count entries"; else echo none; fi)"
+report "pseudo-refs" "$(if [ ${#pseudo_refs[@]} -gt 0 ]; then printf '%s\n' "${pseudo_refs[@]}" | cut -f2 | sort | uniq -c | awk '{printf "%s%s", sep, ($1 > 1 ? $2 " (" $1 " worktrees)" : $2); sep=" "}'; else echo none; fi)"
+tool_names=("${tool_dirs[@]#"$common_dir"/}")
+report "tool state" "$(if [ ${#tool_dirs[@]} -gt 0 ]; then printf '%s/\n' "${tool_names[@]}" | paste -sd' '; else echo none; fi)"
+report "unreachable after" "$(if [ -n "$pruned" ]; then describe_objects <<<"$pruned"; else echo none; fi)"
+report "size now" "$(sizes)"
+
+blocked=false
+if [ "$held_by_remotes" -gt 0 ]; then
+  echo "✗ remote-tracking refs keep $held_by_remotes old commits alive; push --force and fetch --prune first."
+  blocked=true
+fi
+if [ ${#in_progress[@]} -gt 0 ]; then
+  echo "✗ an operation is in progress (${in_progress[*]}); finish or abort it first."
+  blocked=true
+fi
+if [ "$index_only" -gt 0 ]; then
+  echo "! $index_only staged blobs are in no commit and stay in the object store; check git status in each worktree (${#worktrees[@]}) and unstage old content."
+fi
+if compgen -G "$common_dir/objects/pack/*.keep" >/dev/null; then
+  echo "! .keep packs exist; git gc will not rewrite them and they may still hold old objects."
+fi
+if [ -s "$common_dir/objects/info/alternates" ]; then
+  echo "! objects are borrowed from other repositories (objects/info/alternates); those are not touched."
+fi
+
+if ! $force; then
+  if $blocked; then
+    echo "Nothing removed. Fix the above before running with --force."
+  else
+    echo "Nothing removed. Re-run with --force to remove the above."
+  fi
+  exit 0
+fi
+if $blocked; then
+  echo "Nothing removed." >&2
+  exit 1
+fi
+
+before=$(sizes)
+if [ -n "$original_refs" ]; then
+  while read -r ref; do git update-ref -d "$ref"; done <<<"$original_refs"
+fi
+[ "$stash_count" -gt 0 ] && git stash clear
+for e in "${pseudo_refs[@]}"; do
+  wt=${e%%$'\t'*}
+  r=${e#*$'\t'}
+  if [ "$r" = FETCH_HEAD ]; then
+    rm -f "$(git -C "$wt" rev-parse --path-format=absolute --git-dir)/FETCH_HEAD"
+  else
+    git -C "$wt" update-ref -d "$r"
+  fi
+done
+[ ${#tool_dirs[@]} -gt 0 ] && rm -rf "${tool_dirs[@]}"
+git reflog expire --expire=now --expire-unreachable=now --all
+git gc --prune=now --aggressive --quiet
+
+left=$(git fsck --unreachable --no-progress 2>/dev/null | grep -c '^unreachable ' || true)
+report "size" "$before → $(sizes)"
+if [ "$left" -gt 0 ]; then
+  echo "✗ $left unreachable objects remain (see git fsck --unreachable)." >&2
+  exit 1
+fi
+if [ "$index_only" -gt 0 ]; then
+  echo "✓ no unreachable objects remain, but $index_only staged blobs that are in no commit were kept (see above)."
+else
+  echo "✓ no unreachable objects remain."
+fi
