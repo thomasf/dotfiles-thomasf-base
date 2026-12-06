@@ -55,7 +55,6 @@ upgrader-go() {
   go-install \
       filippo.io/age/cmd/age \
       filippo.io/age/cmd/age-keygen \
-      github.com/ByteNess/aws-vault/v7 \
       github.com/boyter/scc \
       github.com/charmbracelet/glow/v3 \
       github.com/cli/cli/v2/cmd/gh \
