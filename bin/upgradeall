@@ -68,6 +68,7 @@ upgrader-go() {
       github.com/google/gops \
       github.com/google/ko \
       github.com/gopasspw/gopass \
+      github.com/gopasspw/gopass-jsonapi \
       github.com/homeport/dyff/cmd/dyff \
       github.com/junegunn/fzf \
       github.com/magefile/mage \
