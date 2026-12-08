@@ -123,6 +123,7 @@ upgrader-cargo() {
         just \
         mise \
         pastel \
+        rage \
         ripgrep \
         stgit \
         tokei \
