@@ -15,6 +15,10 @@ bin/home-fix
 src = 'cmd/opx'
 condition = "os != 'windows'"
 
+[[go]]
+src = 'cmd/pinentry-auto'
+condition = "os != 'windows'"
+
 [[mount]]
 src = 'config-base/gitu'
 dst = '.config/gitu'

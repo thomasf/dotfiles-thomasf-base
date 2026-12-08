@@ -115,6 +115,11 @@ export PATH
 PASSWORD_STORE_DIR="${HOME}/src/dotfiles/pass"
 export PASSWORD_STORE_DIR
 
+if [ -z "${PINENTRY_PROGRAM+x}" ]; then
+  PINENTRY_PROGRAM="${HOME}/bin/pinentry-auto"
+  export PINENTRY_PROGRAM
+fi
+
 export SKIP_SIMPLE_GIT_HOOKS=1
 
 # Prohibit perl from complaining about missing locales
