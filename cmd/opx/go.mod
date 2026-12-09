@@ -1,6 +1,6 @@
 module dotfiles/base/cmd/opx
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/jezek/xgb v1.3.1
